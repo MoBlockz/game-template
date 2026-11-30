@@ -1,0 +1,80 @@
+name: Release Check
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify entry page and no committed QA captures
+        run: |
+          set -euo pipefail
+          if [ ! -f index.html ]; then
+            echo "::error::Missing index.html in repository root."
+            exit 1
+          fi
+          if git ls-files .audit .qa | grep -q .; then
+            echo "::error::Scratch QA files under .audit/ or .qa/ must not be committed."
+            git ls-files .audit .qa
+            exit 1
+          fi
+
+      - name: Check standalone and inline JavaScript syntax
+        run: |
+          set -euo pipefail
+          while IFS= read -r -d '' file; do
+            echo "Checking $file"
+            node --check "$file"
+          done < <(find . -path ./node_modules -prune -o -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' \) -print0)
+
+          node -e '
+            const fs = require("node:fs");
+            const os = require("node:os");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+
+            const html = fs.readFileSync("index.html", "utf8");
+            const scriptRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+            let index = 0;
+            let match;
+            while ((match = scriptRe.exec(html)) !== null) {
+              const attrs = match[1] || "";
+              const body = (match[2] || "").trim();
+              if (!body || /\bsrc\s*=/i.test(attrs)) continue;
+              const typeMatch = attrs.match(/\btype\s*=\s*(?:"([^"]*)"|\x27([^\x27]*)\x27|([^\s>]+))/i);
+              const type = (typeMatch?.[1] || typeMatch?.[2] || typeMatch?.[3] || "").toLowerCase();
+              if (type && !["text/javascript", "application/javascript", "module"].includes(type)) continue;
+              index += 1;
+              const ext = type === "module" ? ".mjs" : ".js";
+              const tmp = path.join(os.tmpdir(), `moblockz-inline-${index}${ext}`);
+              fs.writeFileSync(tmp, body, "utf8");
+              try {
+                execFileSync(process.execPath, ["--check", tmp], { stdio: "inherit" });
+                console.log(`Checked inline script #${index} (${ext})`);
+              } finally {
+                fs.rmSync(tmp, { force: true });
+              }
+            }
+          '
+
+      - name: Check kid-safety and private-source boundaries
+        run: |
+          set -euo pipefail
+          if grep -RInE '@repo/blocks|googlesyndication|doubleclick\.net|google-analytics\.com|googletagmanager\.com' --include='*.html' --include='*.js' --include='*.mjs' --include='*.cjs' --exclude-dir=node_modules .; then
+            echo "::error::Disallowed tracker, ad script, or private @repo/blocks reference detected."
+            exit 1
+          fi
+          echo "Kid-safety and private-source boundary checks passed."
